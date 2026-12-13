@@ -106,12 +106,14 @@ const notificationExtraFor = (
   kind: NotificationKind | 'tahajjud',
   h: number,
   m: number,
+  at: Date,
 ) => ({
   source: 'barakah-prayer-times',
   prayerKey: prayer.key,
   prayerLabel: prayer.label,
   kind,
   scheduledMinuteOfDay: h * 60 + m,
+  scheduledAtEpochMs: at.getTime(),
   strictWindowMs: STRICT_NOTIFICATION_WINDOW_MS,
 });
 
@@ -359,7 +361,7 @@ const schedulePrayerNotificationsNow = async (
           id: allocateId(dateKey, prayer.key, kind), title: copy.title, body: copy.body,
           channelId: CHANNEL_ID, group: NOTIFICATION_GROUP, autoCancel: true,
           schedule: { at, allowWhileIdle: kind === 'time' },
-          extra: { ...notificationExtraFor(base, kind, eventHour, eventMinute), prayerDate: dateKey, timeZone: day.timeZone },
+          extra: { ...notificationExtraFor(base, kind, eventHour, eventMinute, at), prayerDate: dateKey, timeZone: day.timeZone },
         });
       }
       if (prayer.key.toLowerCase() === 'fajr') {
@@ -372,7 +374,7 @@ const schedulePrayerNotificationsNow = async (
           id: allocateId(dateKey, 'tahajjud', 'time'), title: tahajjudCopy.title, body: tahajjudCopy.body,
           channelId: CHANNEL_ID, group: NOTIFICATION_GROUP, autoCancel: true,
           schedule: { at, allowWhileIdle: true },
-          extra: { ...notificationExtraFor({ key: 'tahajjud', label: 'Tahajjud' }, 'tahajjud', Math.floor(minuteOfDay / 60), minuteOfDay % 60), prayerDate: dateKey, timeZone: day.timeZone },
+          extra: { ...notificationExtraFor({ key: 'tahajjud', label: 'Tahajjud' }, 'tahajjud', Math.floor(minuteOfDay / 60), minuteOfDay % 60, at), prayerDate: dateKey, timeZone: day.timeZone },
         });
       }
     }
