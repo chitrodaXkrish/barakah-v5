@@ -21,7 +21,13 @@ interface AlAdhanPrayerTimeResponse {
   status: string;
   data?: {
     timings?: Record<string, string>;
+    meta?: { timezone?: string };
   };
+}
+
+export interface NotificationPrayerDay {
+  prayers: AppPrayerTime[];
+  timeZone: string;
 }
 
 const PRAYER_LABELS: Record<PrayerKey, string> = {
@@ -356,6 +362,29 @@ const fetchAlAdhanPrayerTimes = async (
   }
 
   return mapTimings(timings);
+};
+
+/** Fetches notification timings with the location timezone supplied by AlAdhan.
+ * This intentionally does not alter the existing prayer page calculation path.
+ */
+export const fetchNotificationPrayerDay = async (
+  latitude: number,
+  longitude: number,
+  date: Date,
+  country?: string,
+): Promise<NotificationPrayerDay> => {
+  const { method, school } = getPrayerSettings(country);
+  const dateParam = [date.getDate().toString().padStart(2, '0'), (date.getMonth() + 1).toString().padStart(2, '0'), date.getFullYear()].join('-');
+  const params = new URLSearchParams({ latitude: String(latitude), longitude: String(longitude), method, school });
+  const response = await fetch(`https://api.aladhan.com/v1/timings/${dateParam}?${params.toString()}`);
+  if (!response.ok) throw new Error('Unable to fetch prayer notification times');
+  const data = (await response.json()) as AlAdhanPrayerTimeResponse;
+  const timings = data.data?.timings;
+  const timeZone = data.data?.meta?.timezone;
+  if (data.code !== 200 || data.status !== 'OK' || !timings || !timeZone) {
+    throw new Error('Prayer time data or location timezone was not available');
+  }
+  return { prayers: mapTimings(timings), timeZone };
 };
 
 export const prayerMinutes = (prayer: Pick<AppPrayerTime, 'h' | 'm'>) =>
