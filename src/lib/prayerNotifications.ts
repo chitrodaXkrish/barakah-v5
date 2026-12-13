@@ -3,6 +3,7 @@ import {
   LocalNotifications,
   type LocalNotificationSchema,
 } from '@capacitor/local-notifications';
+import { fetchNotificationPrayerDay } from '@/lib/islamicPrayerTimes';
 
 export interface PrayerNotificationTime {
   key: string;
@@ -21,7 +22,10 @@ export interface PrayerNotificationPreview {
 
 const CHANNEL_ID = 'prayer-times';
 const NOTIFICATION_GROUP = 'barakah-prayer-times';
-const MAX_PRAYER_NOTIFICATION_SLOTS = 6;
+const MAX_PENDING_PRAYER_NOTIFICATIONS = 64;
+const SCHEDULING_DAYS = 4;
+export const PRAYER_NOTIFICATION_TIMEZONE_KEY = 'barakah_prayer_notification_timezone';
+const PERMISSION_PROMPTED_KEY = 'barakah_prayer_notification_permission_prompted_v1';
 const PRE_PRAYER_MINUTES = 5;
 const AFTER_PRAYER_MINUTES = 30;
 const TAHAJJUD_BEFORE_FAJR_MINUTES = 90;
@@ -34,14 +38,31 @@ const notificationId = (index: number, kind: NotificationKind) =>
 
 const tahajjudNotificationId = 7999;
 
-const notificationIdsForSlots = (slotCount: number) => [
-  ...Array.from({ length: slotCount }).flatMap((_, index) => [
+const LEGACY_PRAYER_IDS = [
+  ...Array.from({ length: 6 }).flatMap((_, index) => [
     { id: notificationId(index, 'pre') },
     { id: notificationId(index, 'time') },
     { id: notificationId(index, 'after') },
   ]),
   { id: tahajjudNotificationId },
 ];
+const MANAGED_PRAYER_IDS_KEY = 'barakah_prayer_notification_ids_v1';
+let prayerScheduleQueue: Promise<void> = Promise.resolve();
+
+const serializePrayerSchedule = <T,>(operation: () => Promise<T>) => {
+  const result = prayerScheduleQueue.then(operation, operation);
+  prayerScheduleQueue = result.then(() => undefined, () => undefined);
+  return result;
+};
+
+const readManagedPrayerIds = () => {
+  try {
+    const ids = JSON.parse(localStorage.getItem(MANAGED_PRAYER_IDS_KEY) || '[]');
+    return Array.isArray(ids) ? ids.filter((id): id is number => Number.isInteger(id)) : [];
+  } catch {
+    return [];
+  }
+};
 
 const shiftMinutes = (h: number, m: number, deltaMinutes: number) => {
   const total = (h * 60 + m + deltaMinutes + 24 * 60) % (24 * 60);
@@ -79,15 +100,6 @@ const formatPreviewTime = (date: Date, now: Date) => {
   if (isTomorrow) return `Tomorrow, ${time}`;
   return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
 };
-
-const dailyScheduleAt = (h: number, m: number, allowWhileIdle = false) => ({
-  on: {
-    hour: h,
-    minute: m,
-    second: 0,
-  },
-  ...(allowWhileIdle ? { allowWhileIdle: true } : {}),
-});
 
 const notificationExtraFor = (
   prayer: PrayerNotificationTime | { key: string; label: string },
@@ -235,20 +247,51 @@ export const createPrayerNotificationPreviews = (
     .sort((a, b) => a.at.getTime() - b.at.getTime())
     .slice(0, limit);
 
-export const schedulePrayerNotifications = async (
+export const schedulePrayerNotifications = (
   prayers: PrayerNotificationTime[],
+  location?: { latitude: number; longitude: number; country?: string },
+ ) => serializePrayerSchedule(() => schedulePrayerNotificationsNow(prayers, location));
+
+const schedulePrayerNotificationsNow = async (
+  prayers: PrayerNotificationTime[],
+  location?: { latitude: number; longitude: number; country?: string },
 ) => {
   if (!Capacitor.isNativePlatform()) return false;
 
-  const displayPermission = await LocalNotifications.checkPermissions();
-  const permission =
-    displayPermission.display === 'granted'
-      ? displayPermission
-      : await LocalNotifications.requestPermissions();
-
-  if (permission.display !== 'granted') return false;
+  const cancelExistingPrayerNotifications = async (preserveIds: Set<number> = new Set()) => {
+    const pending = await LocalNotifications.getPending();
+    const managedIds = new Set([...readManagedPrayerIds(), ...LEGACY_PRAYER_IDS.map(({ id }) => id)]);
+    for (const notification of pending.notifications) {
+      if ((notification.extra as { source?: string } | undefined)?.source === 'barakah-prayer-times') {
+        managedIds.add(notification.id);
+      }
+    }
+    await LocalNotifications.cancel({ notifications: [...managedIds]
+      .filter((id) => !preserveIds.has(id))
+      .map((id) => ({ id })) });
+    try { localStorage.removeItem(MANAGED_PRAYER_IDS_KEY); } catch { /* Storage may be unavailable. */ }
+  };
+  let displayPermission = await LocalNotifications.checkPermissions();
+  // Keep the existing first-run opt-in prompt, but don't repeat it after a
+  // dismissal. A user can grant access later in system settings and resume.
+  let wasPrompted = false;
+  try { wasPrompted = localStorage.getItem(PERMISSION_PROMPTED_KEY) === 'true'; } catch { /* Storage may be unavailable. */ }
+  if (displayPermission.display === 'prompt' && !wasPrompted) {
+    try { localStorage.setItem(PERMISSION_PROMPTED_KEY, 'true'); } catch { /* Storage may be unavailable. */ }
+    displayPermission = await LocalNotifications.requestPermissions();
+  }
+  if (displayPermission.display !== 'granted') {
+    await cancelExistingPrayerNotifications();
+    return false;
+  }
+  // Remove the old indefinite repeats even if a future date lookup temporarily fails.
+  await LocalNotifications.cancel({ notifications: LEGACY_PRAYER_IDS });
 
   if (Capacitor.getPlatform() === 'android') {
+    const exactAlarm = await LocalNotifications.checkExactNotificationSetting().catch(() => ({ value: false }));
+    if (!exactAlarm.value) {
+      console.info('[PrayerNotifications] Android exact-alarm access is unavailable; the OS may deliver alarms inexactly.');
+    }
     await LocalNotifications.createChannel({
       id: CHANNEL_ID,
       name: 'Prayer Times',
@@ -259,84 +302,135 @@ export const schedulePrayerNotifications = async (
     });
   }
 
-  await LocalNotifications.cancel({
-    notifications: notificationIdsForSlots(
-      Math.max(prayers.length, MAX_PRAYER_NOTIFICATION_SLOTS),
-    ),
-  });
-
-  const notifications: LocalNotificationSchema[] = prayers.flatMap(
-    (prayer, index) => {
-      const reminder = subtractMinutes(prayer.h, prayer.m, PRE_PRAYER_MINUTES);
-      const after = shiftMinutes(prayer.h, prayer.m, AFTER_PRAYER_MINUTES);
-      const preCopy = notificationCopyFor(prayer, 'pre');
-      const timeCopy = notificationCopyFor(prayer, 'time');
-
-      return [
-        {
-          id: notificationId(index, 'pre'),
-          title: preCopy.title,
-          body: preCopy.body,
-          channelId: CHANNEL_ID,
-          group: NOTIFICATION_GROUP,
-          autoCancel: true,
-          schedule: dailyScheduleAt(reminder.h, reminder.m),
-          extra: notificationExtraFor(prayer, 'pre', reminder.h, reminder.m),
-        },
-        {
-          id: notificationId(index, 'time'),
-          title: timeCopy.title,
-          body: timeCopy.body,
-          channelId: CHANNEL_ID,
-          group: NOTIFICATION_GROUP,
-          autoCancel: true,
-          schedule: dailyScheduleAt(prayer.h, prayer.m, true),
-          extra: notificationExtraFor(prayer, 'time', prayer.h, prayer.m),
-        },
-        {
-          id: notificationId(index, 'after'),
-          title: afterPrayerCopy.title,
-          body: afterPrayerCopy.body,
-          channelId: CHANNEL_ID,
-          group: NOTIFICATION_GROUP,
-          autoCancel: true,
-          schedule: dailyScheduleAt(after.h, after.m),
-          extra: notificationExtraFor(prayer, 'after', after.h, after.m),
-        },
-      ];
-    },
-  );
-
-  const fajr = prayers.find((prayer) => prayer.key.toLowerCase() === 'fajr');
-  if (fajr) {
-    const tahajjud = subtractMinutes(fajr.h, fajr.m, TAHAJJUD_BEFORE_FAJR_MINUTES);
-    notifications.push({
-      id: tahajjudNotificationId,
-      title: tahajjudCopy.title,
-      body: tahajjudCopy.body,
-      channelId: CHANNEL_ID,
-      group: NOTIFICATION_GROUP,
-      autoCancel: true,
-      schedule: dailyScheduleAt(tahajjud.h, tahajjud.m, true),
-      extra: notificationExtraFor(
-        { key: 'tahajjud', label: 'Tahajjud' },
-        'tahajjud',
-        tahajjud.h,
-        tahajjud.m,
-      ),
-    });
+  if (!location) return false;
+  const now = new Date();
+  let today = await fetchNotificationPrayerDay(location.latitude, location.longitude, now, location.country);
+  let dayParts = zonedParts(now, today.timeZone);
+  if (dayParts.year !== now.getFullYear() || dayParts.month !== now.getMonth() + 1 || dayParts.day !== now.getDate()) {
+    today = await fetchNotificationPrayerDay(location.latitude, location.longitude, dateAtLocalNoon(dayParts), location.country);
+    dayParts = zonedParts(now, today.timeZone);
   }
-
-  await LocalNotifications.schedule({ notifications });
+  try { localStorage.setItem(PRAYER_NOTIFICATION_TIMEZONE_KEY, today.timeZone); } catch { /* Storage may be unavailable. */ }
+  const pendingBeforeSchedule = await LocalNotifications.getPending();
+  const pendingPrayerIds = new Set([
+    ...readManagedPrayerIds(),
+    ...LEGACY_PRAYER_IDS.map(({ id }) => id),
+    ...pendingBeforeSchedule.notifications
+      .filter((notification) => (notification.extra as { source?: string } | undefined)?.source === 'barakah-prayer-times')
+      .map(({ id }) => id),
+  ]);
+  const unrelatedNotificationIds = new Set(
+    pendingBeforeSchedule.notifications
+      .filter(({ id }) => !pendingPrayerIds.has(id))
+      .map(({ id }) => id),
+  );
+  const notifications: LocalNotificationSchema[] = [];
+  const assignedIds = new Set<number>();
+  const allocateId = (date: string, prayer: string, kind: string) => {
+    let id = datedId(date, prayer, kind);
+    while (assignedIds.has(id) || unrelatedNotificationIds.has(id)) id = id >= 2_000_009_999 ? 10_000 : id + 1;
+    assignedIds.add(id);
+    return id;
+  };
+  for (let dayOffset = 0; dayOffset < SCHEDULING_DAYS; dayOffset += 1) {
+    const date = addCalendarDays(dayParts, dayOffset);
+    const day = dayOffset === 0
+      ? today
+      : await fetchNotificationPrayerDay(location.latitude, location.longitude, dateAtLocalNoon(date), location.country);
+    const dateKey = `${date.year}-${String(date.month).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
+    const datedPrayers = day.prayers.filter((prayer) => prayer.key !== 'sunrise');
+    for (const prayer of datedPrayers) {
+      const base = { ...prayer, dateKey };
+      const slots: Array<{ kind: NotificationKind; minutes: number }> = [
+        { kind: 'pre', minutes: -PRE_PRAYER_MINUTES },
+        { kind: 'time', minutes: 0 },
+        { kind: 'after', minutes: AFTER_PRAYER_MINUTES },
+      ];
+      for (const { kind, minutes } of slots) {
+        const total = prayer.h * 60 + prayer.m + minutes;
+        const eventDate = total < 0 ? previousCalendarDay(date) : addCalendarDays(date, Math.floor(total / 1440));
+        const normalizedTotal = ((total % 1440) + 1440) % 1440;
+        const eventHour = Math.floor(normalizedTotal / 60);
+        const eventMinute = normalizedTotal % 60;
+        const at = zonedDate(eventDate, eventHour, eventMinute, day.timeZone);
+        if (at <= now) continue;
+        const copy = notificationCopyFor(prayer, kind);
+        notifications.push({
+          id: allocateId(dateKey, prayer.key, kind), title: copy.title, body: copy.body,
+          channelId: CHANNEL_ID, group: NOTIFICATION_GROUP, autoCancel: true,
+          schedule: { at, allowWhileIdle: kind === 'time' },
+          extra: { ...notificationExtraFor(base, kind, eventHour, eventMinute), prayerDate: dateKey, timeZone: day.timeZone },
+        });
+      }
+      if (prayer.key.toLowerCase() === 'fajr') {
+        const total = prayer.h * 60 + prayer.m - TAHAJJUD_BEFORE_FAJR_MINUTES;
+        let tahajjudDate = date;
+        let minuteOfDay = total;
+        if (total < 0) { tahajjudDate = previousCalendarDay(date); minuteOfDay += 1440; }
+        const at = zonedDate(tahajjudDate, Math.floor(minuteOfDay / 60), minuteOfDay % 60, day.timeZone);
+        if (at > now) notifications.push({
+          id: allocateId(dateKey, 'tahajjud', 'time'), title: tahajjudCopy.title, body: tahajjudCopy.body,
+          channelId: CHANNEL_ID, group: NOTIFICATION_GROUP, autoCancel: true,
+          schedule: { at, allowWhileIdle: true },
+          extra: { ...notificationExtraFor({ key: 'tahajjud', label: 'Tahajjud' }, 'tahajjud', Math.floor(minuteOfDay / 60), minuteOfDay % 60), prayerDate: dateKey, timeZone: day.timeZone },
+        });
+      }
+    }
+  }
+  notifications.sort((a, b) => a.schedule!.at!.getTime() - b.schedule!.at!.getTime());
+  const unrelatedPendingCount = unrelatedNotificationIds.size;
+  const platformCapacity = Capacitor.getPlatform() === 'ios'
+    ? Math.max(0, MAX_PENDING_PRAYER_NOTIFICATIONS - unrelatedPendingCount)
+    : MAX_PENDING_PRAYER_NOTIFICATIONS;
+  const upcoming = notifications.slice(0, platformCapacity);
+  if (upcoming.length) await LocalNotifications.schedule({ notifications: upcoming });
+  // Replace stale requests only after the new set was accepted by the native plugin.
+  await cancelExistingPrayerNotifications(new Set(upcoming.map(({ id }) => id)));
+  try {
+    localStorage.setItem(MANAGED_PRAYER_IDS_KEY, JSON.stringify(upcoming.map(({ id }) => id)));
+  } catch { /* Native pending requests remain valid if storage is unavailable. */ }
   return true;
 };
 
-export const cancelPrayerNotifications = async () => {
+const zdtFormat = (date: Date, timeZone: string) => new Intl.DateTimeFormat('en-US', {
+  timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23',
+}).formatToParts(date).reduce<Record<string, number>>((parts, part) => {
+  if (part.type !== 'literal') parts[part.type] = Number(part.value);
+  return parts;
+}, {});
+type CalendarDate = { year: number; month: number; day: number };
+const zonedParts = (date: Date, zone: string): CalendarDate => {
+  const parts = zdtFormat(date, zone);
+  return { year: parts.year, month: parts.month, day: parts.day };
+};
+const dateAtLocalNoon = ({ year, month, day }: CalendarDate) => new Date(year, month - 1, day, 12);
+const addCalendarDays = (date: CalendarDate, days: number): CalendarDate => zonedParts(new Date(Date.UTC(date.year, date.month - 1, date.day + days, 12)), 'UTC');
+const previousCalendarDay = (date: CalendarDate) => addCalendarDays(date, -1);
+const zonedDate = (date: CalendarDate, hour: number, minute: number, zone: string) => {
+  const target = Date.UTC(date.year, date.month - 1, date.day, hour, minute);
+  let guess = target;
+  for (let i = 0; i < 3; i += 1) {
+    const p = zdtFormat(new Date(guess), zone);
+    guess += target - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
+  }
+  return new Date(guess);
+};
+const datedId = (date: string, prayer: string, kind: string) => {
+  const input = `${date}:${prayer}:${kind}`;
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+  return (hash >>> 0) % 2_000_000_000 + 10_000;
+};
+
+export const cancelPrayerNotifications = () => serializePrayerSchedule(async () => {
   if (!Capacitor.isNativePlatform()) return false;
 
   await LocalNotifications.cancel({
-    notifications: notificationIdsForSlots(MAX_PRAYER_NOTIFICATION_SLOTS),
+    notifications: [...new Set([...LEGACY_PRAYER_IDS.map(({ id }) => id), ...readManagedPrayerIds(), ...(await LocalNotifications.getPending()).notifications
+      .filter((n) => (n.extra as { source?: string } | undefined)?.source === 'barakah-prayer-times')
+      .map(({ id }) => id)])].map((id) => ({ id })),
   });
+  try { localStorage.removeItem(MANAGED_PRAYER_IDS_KEY); } catch { /* Storage may be unavailable. */ }
 
   return true;
-};
+});
