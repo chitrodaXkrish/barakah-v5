@@ -4,7 +4,7 @@ workflows:
     max_build_duration: 120
     instance_type: mac_mini_m2
     integrations:
-      app_store_connect: 3W8NM47W7Q
+      app_store_connect: MIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgahCs/Tjie2lAUn2t+wLidZuHcQiLHbMrFKbF6V/w6YigCgYIKoZIzj0DAQehRANCAASaefVStnU3duM+eZYuPKrOf6840ou71uRhFmrOahFvk2DohbTb9PtLrt4VB+AVyGXPsbCqn29v7zwplxJjQsFI
     environment:
       groups:
         - Supabase
